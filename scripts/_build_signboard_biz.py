@@ -10,6 +10,7 @@ from fastapi import APIRouter, Header
 
 from auth import current_user
 from db import PRODUCT_META, connect
+from layout_ledger import CANVAS_BLANK, layout_ledger
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
@@ -31,6 +32,20 @@ def dashboard(authorization: str | None = Header(default=None)):
         overrides = conn.execute(
             "SELECT COUNT(*) c FROM overrides WHERE official=1 AND active=1"
         ).fetchone()["c"]
+        # 总览页同账：正式发布绑定零槽布局即为空白画布，必须计入而非假绿。
+        bindings = conn.execute(
+            """
+            SELECT p.layout_id, l.slots_json
+            FROM publications p
+            LEFT JOIN layouts l ON l.id=p.layout_id
+            WHERE p.official=1 AND p.status='published'
+            """
+        ).fetchall()
+    blank_canvas = sum(
+        1
+        for b in bindings
+        if layout_ledger(b["layout_id"], b["slots_json"])["canvas_state"] == CANVAS_BLANK
+    )
     return {
         "product": PRODUCT_META["name"],
         "domain": PRODUCT_META["domain"],
@@ -43,6 +58,7 @@ def dashboard(authorization: str | None = Header(default=None)):
         "open_shadows": shadows,
         "panic_events": panics,
         "active_overrides": overrides,
+        "blank_canvas_screens": blank_canvas,
     }
 '''
 
@@ -143,6 +159,7 @@ from fastapi import APIRouter, Header, HTTPException
 from audit_svc import write_audit, write_history
 from auth import current_user, require_writer
 from db import connect, rows_to_list
+from layout_ledger import CANVAS_BLANK, layout_ledger
 from models import SCREEN_STATUS_LABEL, ZONE_TYPE_LABEL
 from validators import require_code, require_screen_status, require_title
 
@@ -165,8 +182,13 @@ def list_screens(authorization: str | None = Header(default=None)):
     with connect() as conn:
         rows = conn.execute(
             """
-            SELECT s.*, z.code zone_code, z.title zone_title, z.zone_type, z.risk_level
-            FROM screens s JOIN zones z ON z.id=s.zone_id
+            SELECT s.*, z.code zone_code, z.title zone_title, z.zone_type, z.risk_level,
+                   p.layout_id pub_layout_id, l.slots_json pub_slots_json
+            FROM screens s
+            JOIN zones z ON z.id=s.zone_id
+            LEFT JOIN publications p
+                   ON p.screen_id=s.id AND p.official=1 AND p.status='published'
+            LEFT JOIN layouts l ON l.id=p.layout_id
             ORDER BY s.id
             """
         ).fetchall()
@@ -175,6 +197,11 @@ def list_screens(authorization: str | None = Header(default=None)):
         d = dict(r)
         d["status_label"] = SCREEN_STATUS_LABEL.get(d["status"], d["status"])
         d["zone_type_label"] = ZONE_TYPE_LABEL.get(d["zone_type"], d["zone_type"])
+        # 屏幕页画布账实：绑定空槽布局的屏幕一律标空白，不得显示可用。
+        ledger = layout_ledger(d.pop("pub_layout_id", None), d.pop("pub_slots_json", None))
+        d["canvas_state"] = ledger["canvas_state"]
+        d["blank_canvas"] = ledger["canvas_state"] == CANVAS_BLANK
+        d["layout_slot_count"] = ledger["layout_slot_count"]
         items.append(d)
     return {"items": items}
 
@@ -236,6 +263,7 @@ from fastapi import APIRouter, Header, HTTPException
 from audit_svc import write_history
 from auth import current_user, require_writer
 from db import connect, rows_to_list
+from layout_ledger import CANVAS_BLANK, layout_ledger
 from models import RISK_LEVELS, ZONE_TYPE_LABEL
 from policies import assert_zone_risk_for_outdoor
 from validators import require_code, require_positive_int, require_title, require_zone_type
@@ -248,9 +276,29 @@ def list_zones(authorization: str | None = Header(default=None)):
     current_user(authorization)
     with connect() as conn:
         rows = rows_to_list(conn.execute("SELECT * FROM zones ORDER BY id").fetchall())
+        bindings = conn.execute(
+            """
+            SELECT s.zone_id, p.layout_id, l.slots_json
+            FROM screens s
+            JOIN publications p
+                 ON p.screen_id=s.id AND p.official=1 AND p.status='published'
+            LEFT JOIN layouts l ON l.id=p.layout_id
+            """
+        ).fetchall()
+    blank_by_zone: dict[int, int] = {}
+    bound_by_zone: dict[int, int] = {}
+    for b in bindings:
+        ledger = layout_ledger(b["layout_id"], b["slots_json"])
+        if ledger["canvas_state"] == "unbound":
+            continue
+        bound_by_zone[b["zone_id"]] = bound_by_zone.get(b["zone_id"], 0) + 1
+        if ledger["canvas_state"] == CANVAS_BLANK:
+            blank_by_zone[b["zone_id"]] = blank_by_zone.get(b["zone_id"], 0) + 1
     for r in rows:
         r["zone_type_label"] = ZONE_TYPE_LABEL.get(r["zone_type"], r["zone_type"])
         r["risk_label"] = RISK_LEVELS.get(r["risk_level"], str(r["risk_level"]))
+        r["bound_screens"] = bound_by_zone.get(r["id"], 0)
+        r["blank_canvas_screens"] = blank_by_zone.get(r["id"], 0)
     return {"items": rows}
 
 

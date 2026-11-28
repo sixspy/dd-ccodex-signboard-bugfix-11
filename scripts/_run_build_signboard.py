@@ -35,7 +35,7 @@ def main() -> None:
 
     # root meta from base.main partial — call only the file writers we need
     w("requirements.txt", "fastapi==0.115.6\nuvicorn[standard]==0.32.1\npytest==8.3.4\nhttpx==0.28.1\n")
-    w("pytest.ini", "[pytest]\npythonpath = backend\ntestpaths = tests\n")
+    w("pytest.ini", "[pytest]\npythonpath = backend\ntestpaths = tests\npython_files = test_*.py bug_*.py\n")
     w(".gitignore", "data/\n__pycache__/\n.pytest_cache/\n*.pyc\n.venv/\n")
     w(
         "Dockerfile",
@@ -91,6 +91,10 @@ services:
 
 正确性口径只能走甲乙中的一种且两边不得混用。
 
+### signboard-bugfix-11 · 空槽布局埋雷案（当班封死）
+
+空槽位布局：甲路径（正式发布）整笔拒写、正式布局册零增；乙路径（影子草案）只许影子布局草案、升正必被拦、正式区零改。两边不得混用。`布局创建槽位互斥` 两路并发一胜一败，败方只留争用痕（action=contend）。布局槽位与发布绑定同事务跨表联查（layout_ledger），五页账实一致不假绿。红测：tests/bug_lay_empty_red.py、bug_lay_bind_mirage.py、bug_lay_race.py（并发走 duel_layout_empty_pack.py）。
+
 ## 一键起环境
 
 ```bash
@@ -143,6 +147,7 @@ python scripts/count_loc.py
     w("backend/evaluate_svc.py", write.EVALUATE)
     w("backend/history_svc.py", write.HISTORY)
     w("backend/layouts_svc.py", write.LAYOUTS)
+    w("backend/layout_ledger.py", write.LAYOUT_LEDGER)
     w("backend/stubs_svc.py", write.STUBS)
     w("backend/app.py", write.APP)
 

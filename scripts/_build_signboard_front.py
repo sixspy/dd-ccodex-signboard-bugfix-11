@@ -450,7 +450,8 @@ const {title.replace("-", "").title().replace(" ", "")}Comp = {{
 VIEWS = {}
 
 VIEWS["dashboard_view.js"] = r'''
-app.component("dashboard-view", {
+window.SB_VIEWS = window.SB_VIEWS || {};
+window.SB_VIEWS["dashboard-view"] = {
   template: `
   <div class="panel">
     <h2>总览</h2>
@@ -470,13 +471,15 @@ app.component("dashboard-view", {
       { k: "pubs", l: "正式发布", v: d.official_publications },
       { k: "shadows", l: "待升正影子", v: d.open_shadows },
       { k: "ov", l: "生效覆盖", v: d.active_overrides },
+      { k: "blank", l: "空白画布屏", v: d.blank_canvas_screens },
     ];
   }
-});
+};
 '''
 
 VIEWS["zones_view.js"] = r'''
-app.component("zones-view", {
+window.SB_VIEWS = window.SB_VIEWS || {};
+window.SB_VIEWS["zones-view"] = {
   template: `
   <div>
     <div class="panel">
@@ -499,11 +502,14 @@ app.component("zones-view", {
     </div>
     <div class="panel">
       <table>
-        <thead><tr><th>编码</th><th>标题</th><th>类型</th><th>风险</th><th>楼层</th></tr></thead>
+        <thead><tr><th>编码</th><th>标题</th><th>类型</th><th>风险</th><th>绑定屏</th><th>空白画布</th><th>楼层</th></tr></thead>
         <tbody>
           <tr v-for="z in items" :key="z.id">
             <td>{{ z.code }}</td><td>{{ z.title }}</td><td>{{ z.zone_type_label }}</td>
-            <td>{{ z.risk_label }}</td><td>{{ z.floor_label || "—" }}</td>
+            <td>{{ z.risk_label }}</td>
+            <td>{{ z.bound_screens }}</td>
+            <td><span class="badge" :class="z.blank_canvas_screens ? 'bad' : ''">{{ z.blank_canvas_screens }}</span></td>
+            <td>{{ z.floor_label || "—" }}</td>
           </tr>
         </tbody>
       </table>
@@ -519,30 +525,39 @@ app.component("zones-view", {
       catch (e) { this.error = e.message; }
     }
   }
-});
+};
 '''
 
 VIEWS["screens_view.js"] = r'''
-app.component("screens-view", {
+window.SB_VIEWS = window.SB_VIEWS || {};
+window.SB_VIEWS["screens-view"] = {
   template: `
   <div class="panel">
     <h2>屏幕台账</h2>
-    <p class="lead">物理终端绑定分区、分辨率与在线状态。</p>
+    <p class="lead">物理终端绑定分区、分辨率与在线状态。画布列与发布绑定同账，空槽布局显示空白画布。</p>
     <table>
-      <thead><tr><th>编码</th><th>标题</th><th>分区</th><th>分辨率</th><th>状态</th><th>风险</th></tr></thead>
+      <thead><tr><th>编码</th><th>标题</th><th>分区</th><th>分辨率</th><th>状态</th><th>风险</th><th>画布</th></tr></thead>
       <tbody>
         <tr v-for="s in items" :key="s.id">
           <td>{{ s.code }}</td><td>{{ s.title }}</td><td>{{ s.zone_title }}</td>
           <td>{{ s.resolution }}</td>
           <td><span class="badge" :class="s.status==='online'?'':(s.status==='maintenance'?'bad':'warn')">{{ s.status_label }}</span></td>
           <td>{{ s.risk_level }}</td>
+          <td><span class="badge" :class="s.canvas_state === 'ok' ? '' : 'bad'">{{ canvasLabel(s) }}</span></td>
         </tr>
       </tbody>
     </table>
   </div>`,
   data() { return { items: [] }; },
-  async mounted() { this.items = (await SB.api("/api/screens")).items; }
-});
+  async mounted() { this.items = (await SB.api("/api/screens")).items; },
+  methods: {
+    canvasLabel(s) {
+      if (s.canvas_state === "blank") return "空白画布";
+      if (s.canvas_state === "unbound") return "未绑布局";
+      return "正常";
+    }
+  }
+};
 '''
 
 VIEWS["assets_view.js"] = r'''
@@ -630,7 +645,8 @@ app.component("windows-view", {
 '''
 
 VIEWS["publish_view.js"] = r'''
-app.component("publish-view", {
+window.SB_VIEWS = window.SB_VIEWS || {};
+window.SB_VIEWS["publish-view"] = {
   template: `
   <div class="two-col">
     <div>
@@ -641,8 +657,10 @@ app.component("publish-view", {
           <input v-model.number="form.screen_id" type="number" placeholder="屏幕ID" />
           <input v-model.number="form.playlist_id" type="number" placeholder="清单ID" />
           <input v-model.number="form.window_id" type="number" placeholder="时段ID" />
+          <input v-model.number="form.layout_id" type="number" placeholder="布局ID(可选)" />
           <input v-model="form.summary" placeholder="摘要" />
         </div>
+        <p class="hint">零槽布局不可绑定；正式发布将整笔拒写，影子草案可写但升正必被拦。</p>
         <div class="row-form">
           <button class="primary" @click="official">正式发布（甲）</button>
           <button class="ghost" @click="shadow">写影子草案（乙）</button>
@@ -655,11 +673,13 @@ app.component("publish-view", {
       <div class="panel">
         <h3>正式发布</h3>
         <table>
-          <thead><tr><th>ID</th><th>屏幕</th><th>清单</th><th>时段</th><th>版本</th><th>摘要</th></tr></thead>
+          <thead><tr><th>ID</th><th>屏幕</th><th>清单</th><th>时段</th><th>版本</th><th>画布</th><th>摘要</th></tr></thead>
           <tbody>
             <tr v-for="p in official" :key="p.id">
               <td>{{ p.id }}</td><td>{{ p.screen_code }}</td><td>{{ p.playlist_code }}</td>
-              <td>{{ p.window_code }}</td><td>v{{ p.version }}</td><td>{{ p.summary }}</td>
+              <td>{{ p.window_code }}</td><td>v{{ p.version }}</td>
+              <td><span class="badge" :class="p.canvas_state === 'ok' ? '' : 'bad'">{{ canvasLabel(p) }}</span></td>
+              <td>{{ p.summary }}</td>
             </tr>
           </tbody>
         </table>
@@ -679,7 +699,7 @@ app.component("publish-view", {
   </div>`,
   data() {
     return {
-      form: { screen_id: 1, playlist_id: 1, window_id: 1, summary: "编排发布" },
+      form: { screen_id: 1, playlist_id: 1, window_id: 1, layout_id: null, summary: "编排发布" },
       shadowId: null, official: [], shadows: [], error: "", msg: ""
     };
   },
@@ -709,9 +729,15 @@ app.component("publish-view", {
         const r = await SB.api("/api/publish/shadow/" + this.shadowId + "/promote", { method: "POST", body: "{}" });
         this.msg = "升正完成 version=" + r.version; await this.reload();
       } catch (e) { this.error = e.message; }
+    },
+    canvasLabel(p) {
+      if (p.canvas_state === "blank") return "空白画布";
+      if (p.canvas_state === "unbound") return "未绑布局";
+      if (p.canvas_state === "missing") return "布局缺失";
+      return "正常";
     }
   }
-});
+};
 '''
 
 VIEWS["panic_view.js"] = r'''
@@ -837,45 +863,95 @@ app.component("evaluate-view", {
 '''
 
 VIEWS["history_view.js"] = r'''
-app.component("history-view", {
+window.SB_VIEWS = window.SB_VIEWS || {};
+window.SB_VIEWS["history-view"] = {
   template: `
   <div class="panel">
     <h2>变更历史</h2>
-    <p class="lead">发布、撤屏、覆盖与台账变更同源可追溯。</p>
+    <p class="lead">发布、撤屏、覆盖与台账变更同源可追溯。争用痕（contend）单独标记，不混入正式变更。</p>
+    <p class="hint">争用痕条数：{{ contendCount }}</p>
     <table>
       <thead><tr><th>ID</th><th>实体</th><th>动作</th><th>详情</th><th>操作者</th></tr></thead>
       <tbody>
         <tr v-for="h in items" :key="h.id">
           <td>{{ h.id }}</td><td>{{ h.entity_kind }}#{{ h.entity_id }}</td>
-          <td>{{ h.action }}</td><td>{{ h.detail }}</td><td>{{ h.actor }}</td>
+          <td>
+            <span class="badge" :class="h.is_contend ? 'warn' : ''">{{ h.action }}</span>
+          </td>
+          <td>{{ h.detail }}</td><td>{{ h.actor }}</td>
         </tr>
       </tbody>
     </table>
   </div>`,
-  data() { return { items: [] }; },
-  async mounted() { this.items = (await SB.api("/api/history")).items; }
-});
+  data() { return { items: [], contendCount: 0 }; },
+  async mounted() {
+    const d = await SB.api("/api/history");
+    this.items = d.items;
+    this.contendCount = d.contend_count || 0;
+  }
+};
 '''
 
 VIEWS["layouts_view.js"] = r'''
-app.component("layouts-view", {
+window.SB_VIEWS = window.SB_VIEWS || {};
+window.SB_VIEWS["layouts-view"] = {
   template: `
   <div class="panel">
     <h2>屏幕布局</h2>
-    <p class="lead">多区画布槽位，发布时可绑定。</p>
+    <p class="lead">多区画布槽位，发布时可绑定。至少一槽才可建、才可绑；零槽布局判为不可用。</p>
+    <div class="row-form">
+      <input v-model="form.code" placeholder="编码（小写字母开头）" />
+      <input v-model="form.title" placeholder="标题" />
+      <select v-model.number="form.slot_count">
+        <option :value="0">零槽（应被拒绝）</option>
+        <option :value="1">单槽</option>
+        <option :value="2">双槽</option>
+      </select>
+      <button class="primary" @click="create">新建布局</button>
+    </div>
+    <p class="err" v-if="error">{{ error }}</p>
+    <p v-if="msg">{{ msg }}</p>
     <table>
-      <thead><tr><th>编码</th><th>标题</th><th>槽位数</th><th>备注</th></tr></thead>
+      <thead><tr><th>编码</th><th>标题</th><th>槽位数</th><th>可用</th><th>备注</th></tr></thead>
       <tbody>
         <tr v-for="l in items" :key="l.id">
           <td>{{ l.code }}</td><td>{{ l.title }}</td>
-          <td>{{ (l.slots || []).length }}</td><td>{{ l.note || "—" }}</td>
+          <td>{{ l.slot_count }}</td>
+          <td><span class="badge" :class="l.usable ? '' : 'bad'">{{ l.usable ? "可用" : "空槽不可用" }}</span></td>
+          <td>{{ l.note || "—" }}</td>
         </tr>
       </tbody>
     </table>
   </div>`,
-  data() { return { items: [] }; },
-  async mounted() { this.items = (await SB.api("/api/layouts")).items; }
-});
+  data() {
+    return {
+      items: [], error: "", msg: "",
+      form: { code: "", title: "", slot_count: 1 },
+    };
+  },
+  mounted() { this.reload(); },
+  methods: {
+    async reload() { this.items = (await SB.api("/api/layouts")).items; },
+    slotsFor(n) {
+      const names = ["main", "ticker", "side"];
+      return Array.from({ length: n }, (_, i) => ({
+        name: names[i] || ("slot" + i), x: 0, y: i * 20, w: 100, h: n > 1 ? 50 : 100,
+      }));
+    },
+    async create() {
+      this.error = ""; this.msg = "";
+      const slots = this.slotsFor(this.form.slot_count);
+      try {
+        const r = await SB.api("/api/layouts", {
+          method: "POST",
+          body: JSON.stringify({ code: this.form.code, title: this.form.title, slots }),
+        });
+        this.msg = "布局已创建 slot_count=" + r.slot_count;
+        await this.reload();
+      } catch (e) { this.error = e.message; }
+    }
+  }
+};
 '''
 
 VIEWS["stubs_view.js"] = r'''

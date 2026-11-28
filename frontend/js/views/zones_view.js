@@ -22,11 +22,14 @@ window.SB_VIEWS["zones-view"] = {
     </div>
     <div class="panel">
       <table>
-        <thead><tr><th>编码</th><th>标题</th><th>类型</th><th>风险</th><th>楼层</th></tr></thead>
+        <thead><tr><th>编码</th><th>标题</th><th>类型</th><th>风险</th><th>绑定屏</th><th>空白画布</th><th>楼层</th></tr></thead>
         <tbody>
           <tr v-for="z in items" :key="z.id">
             <td>{{ z.code }}</td><td>{{ z.title }}</td><td>{{ z.zone_type_label }}</td>
-            <td>{{ z.risk_label }}</td><td>{{ z.floor_label || "—" }}</td>
+            <td>{{ z.risk_label }}</td>
+            <td>{{ z.bound_screens }}</td>
+            <td><span class="badge" :class="z.blank_canvas_screens ? 'bad' : ''">{{ z.blank_canvas_screens }}</span></td>
+            <td>{{ z.floor_label || "—" }}</td>
           </tr>
         </tbody>
       </table>

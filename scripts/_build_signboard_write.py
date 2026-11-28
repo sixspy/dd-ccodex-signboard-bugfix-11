@@ -12,11 +12,29 @@ from fastapi import APIRouter, Header, HTTPException
 from audit_svc import write_audit, write_history
 from auth import current_user, require_writer
 from db import connect, rows_to_list
+from layout_ledger import (
+    CANVAS_UNBOUND,
+    assert_layout_bindable,
+    assert_layout_exists,
+    layout_ledger,
+)
 from locks import acquire, release
 from policies import assert_playlist_ready, assert_screen_online, assert_window_open
 from validators import require_positive_int, require_title
 
 router = APIRouter(prefix="/api/publish", tags=["publish"])
+
+
+def _decorate_binding(row: dict, slots_json) -> dict:
+    """同账口径：把布局槽位与发布绑定一起回给前端，杜绝假绿。"""
+    if not row.get("layout_id") or slots_json is None:
+        row["layout_slot_count"] = 0
+        row["canvas_state"] = CANVAS_UNBOUND
+        return row
+    ledger = layout_ledger(row["layout_id"], slots_json)
+    row["layout_slot_count"] = ledger["layout_slot_count"]
+    row["canvas_state"] = ledger["canvas_state"]
+    return row
 
 
 @router.get("/official")
@@ -27,17 +45,22 @@ def list_official(authorization: str | None = Header(default=None)):
             conn.execute(
                 """
                 SELECT p.*, s.code screen_code, s.title screen_title,
-                       pl.code playlist_code, w.code window_code
+                       pl.code playlist_code, w.code window_code, l.slots_json
                 FROM publications p
                 JOIN screens s ON s.id=p.screen_id
                 JOIN playlists pl ON pl.id=p.playlist_id
                 JOIN time_windows w ON w.id=p.window_id
+                LEFT JOIN layouts l ON l.id=p.layout_id
                 WHERE p.official=1
                 ORDER BY p.id DESC
                 """
             ).fetchall()
         )
-    return {"items": rows}
+    items = []
+    for r in rows:
+        slots_json = r.pop("slots_json", None)
+        items.append(_decorate_binding(r, slots_json))
+    return {"items": items}
 
 
 @router.get("/shadows")
@@ -47,16 +70,22 @@ def list_shadows(authorization: str | None = Header(default=None)):
         rows = rows_to_list(
             conn.execute(
                 """
-                SELECT sh.*, s.code screen_code, pl.code playlist_code, w.code window_code
+                SELECT sh.*, s.code screen_code, pl.code playlist_code,
+                       w.code window_code, l.slots_json
                 FROM publish_shadows sh
                 JOIN screens s ON s.id=sh.screen_id
                 JOIN playlists pl ON pl.id=sh.playlist_id
                 JOIN time_windows w ON w.id=sh.window_id
+                LEFT JOIN layouts l ON l.id=sh.layout_id
                 ORDER BY sh.id DESC
                 """
             ).fetchall()
         )
-    return {"items": rows}
+    items = []
+    for r in rows:
+        slots_json = r.pop("slots_json", None)
+        items.append(_decorate_binding(r, slots_json))
+    return {"items": items}
 
 
 def _load_refs(conn, screen_id, playlist_id, window_id):
@@ -86,6 +115,8 @@ def publish_official(body: dict, authorization: str | None = Header(default=None
     try:
         with connect() as conn:
             _load_refs(conn, screen_id, playlist_id, window_id)
+            # 布局槽位与发布绑定必须联查须同事务跨表账实：零槽布局整笔拒写。
+            binding = assert_layout_bindable(conn, layout_id)
             prev = conn.execute(
                 "SELECT version FROM publications WHERE screen_id=? AND official=1",
                 (screen_id,),
@@ -98,7 +129,7 @@ def publish_official(body: dict, authorization: str | None = Header(default=None
                     screen_id,
                     playlist_id,
                     window_id,
-                    layout_id,
+                    binding["layout_id"],
                     version,
                     summary,
                     "published",
@@ -111,7 +142,12 @@ def publish_official(body: dict, authorization: str | None = Header(default=None
             conn.commit()
         write_history("publication", pid, "publish_official", summary, user["username"])
         write_audit(user["username"], "publish.official", {"id": pid, "version": version})
-        return {"id": pid, "version": version, "path": "official"}
+        return {
+            "id": pid,
+            "version": version,
+            "path": "official",
+            "layout_slot_count": binding["layout_slot_count"],
+        }
     finally:
         release(lock_key, user["username"])
 
@@ -128,6 +164,8 @@ def create_shadow(body: dict, authorization: str | None = Header(default=None)):
     layout_id = body.get("layout_id")
     with connect() as conn:
         _load_refs(conn, screen_id, playlist_id, window_id)
+        # 乙路径允许引用尚未齐套的布局（草案阶段只许影子），但布局不存在仍拒。
+        assert_layout_exists(conn, layout_id)
         cur = conn.execute(
             "INSERT INTO publish_shadows(screen_id,playlist_id,window_id,layout_id,summary,status,created_at,created_by) VALUES(?,?,?,?,?,?,?,?)",
             (
@@ -165,6 +203,8 @@ def promote_shadow(shadow_id: int, authorization: str | None = Header(default=No
         with connect() as conn:
             sh = conn.execute("SELECT * FROM publish_shadows WHERE id=?", (shadow_id,)).fetchone()
             _load_refs(conn, sh["screen_id"], sh["playlist_id"], sh["window_id"])
+            # 升正即落正式区，空槽布局必须在此拦死：正式区零改。
+            binding = assert_layout_bindable(conn, sh["layout_id"])
             prev = conn.execute(
                 "SELECT version FROM publications WHERE screen_id=? AND official=1",
                 (sh["screen_id"],),
@@ -177,7 +217,7 @@ def promote_shadow(shadow_id: int, authorization: str | None = Header(default=No
                     sh["screen_id"],
                     sh["playlist_id"],
                     sh["window_id"],
-                    sh["layout_id"],
+                    binding["layout_id"],
                     version,
                     sh["summary"],
                     "published",
@@ -586,6 +626,8 @@ from db import connect, rows_to_list
 
 router = APIRouter(prefix="/api/history", tags=["history"])
 
+CONTEND_ACTION = "contend"
+
 
 @router.get("")
 def list_history(limit: int = 100, authorization: str | None = Header(default=None)):
@@ -597,7 +639,12 @@ def list_history(limit: int = 100, authorization: str | None = Header(default=No
                 (max(1, min(limit, 300)),),
             ).fetchall()
         )
-    return {"items": rows}
+    # BUGFIX-11：败方只留争用痕。此处把 contend 单列标记，
+    # 既可在历史页区分「真实变更」与「互斥争用」，也不影响正式变更计数。
+    for r in rows:
+        r["is_contend"] = r["action"] == CONTEND_ACTION
+    contend = [r for r in rows if r["is_contend"]]
+    return {"items": rows, "contend_count": len(contend), "contend": contend}
 '''
 
 LAYOUTS = r'''
@@ -610,9 +657,30 @@ from fastapi import APIRouter, Header, HTTPException
 from audit_svc import write_history
 from auth import current_user, require_writer
 from db import connect, rows_to_list
-from validators import require_code, require_title
+from layout_ledger import layout_ledger, parse_slots, slot_count_of
+from locks import acquire_exclusive, release
+from validators import require_code, require_slots, require_title
 
 router = APIRouter(prefix="/api/layouts", tags=["layouts"])
+
+# BUGFIX-11「布局创建槽位互斥」：布局册为全局共享序列，创建须串行化。
+LAYOUT_CREATE_LOCK = "layout:create"
+
+
+def _insert_layout(conn, code: str, title: str, slots: list, note: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO layouts(code,title,slots_json,note) VALUES(?,?,?,?)",
+        (code, title, json.dumps(slots, ensure_ascii=False), note),
+    )
+    return cur.lastrowid
+
+
+def _decorate(row: dict) -> dict:
+    slots = parse_slots(row.get("slots_json"))
+    row["slots"] = slots
+    row["slot_count"] = len(slots)
+    row["usable"] = len(slots) > 0
+    return row
 
 
 @router.get("")
@@ -620,12 +688,7 @@ def list_layouts(authorization: str | None = Header(default=None)):
     current_user(authorization)
     with connect() as conn:
         rows = rows_to_list(conn.execute("SELECT * FROM layouts ORDER BY id").fetchall())
-    for r in rows:
-        try:
-            r["slots"] = json.loads(r["slots_json"])
-        except json.JSONDecodeError:
-            r["slots"] = []
-    return {"items": rows}
+    return {"items": [_decorate(r) for r in rows]}
 
 
 @router.post("")
@@ -634,21 +697,111 @@ def create_layout(body: dict, authorization: str | None = Header(default=None)):
     require_writer(user)
     code = require_code(body.get("code"), "布局编码")
     title = require_title(body.get("title"), "布局标题")
-    slots = body.get("slots") or []
-    if not isinstance(slots, list) or not slots:
-        raise HTTPException(400, "布局至少包含一个槽位")
-    with connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO layouts(code,title,slots_json,note) VALUES(?,?,?,?)",
-                (code, title, json.dumps(slots, ensure_ascii=False), body.get("note") or ""),
-            )
-            lid = cur.lastrowid
-            conn.commit()
-        except Exception as exc:
-            raise HTTPException(409, f"布局编码冲突: {exc}") from exc
-    write_history("layout", lid, "create", f"创建布局 {code}", user["username"])
-    return {"id": lid, "code": code}
+    # 空槽位整笔拒写：必须在取锁与落库之前拦截，保证正式布局册零增。
+    slots = require_slots(body.get("slots"))
+
+    try:
+        acquire_exclusive(LAYOUT_CREATE_LOCK, user["username"])
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            # 败方只留争用痕：不落布局行，不指向任何真实布局实体。
+            write_history("layout", -1, "contend", f"争用布局创建锁 {code}", user["username"])
+        raise
+    try:
+        with connect() as conn:
+            try:
+                lid = _insert_layout(conn, code, title, slots, body.get("note") or "")
+                conn.commit()
+            except Exception as exc:
+                raise HTTPException(409, f"布局编码冲突: {exc}") from exc
+        write_history("layout", lid, "create", f"创建布局 {code}", user["username"])
+        return {"id": lid, "code": code, "slot_count": slot_count_of(json.dumps(slots))}
+    finally:
+        release(LAYOUT_CREATE_LOCK, user["username"])
+'''
+
+LAYOUT_LEDGER = r'''
+"""BUGFIX-11 布局槽位 ↔ 发布绑定 跨表账实工具。
+
+所有读侧（布局、发布、屏幕、分区、总览、历史）统一走这里解析槽位，
+保证同一条账实口径：槽位数为 0 的布局绑定到正式发布即为「空白画布」，
+不得在任一页面显示为可用。禁止各页各自算一套造成假绿。
+"""
+from __future__ import annotations
+
+import json
+
+from fastapi import HTTPException
+
+CANVAS_OK = "ok"
+CANVAS_BLANK = "blank"
+CANVAS_UNBOUND = "unbound"
+
+
+def parse_slots(slots_json) -> list:
+    """把 slots_json 解析成槽位列表；任何异常一律视为零槽。"""
+    if not slots_json:
+        return []
+    try:
+        data = json.loads(slots_json)
+    except (TypeError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def slot_count_of(slots_json) -> int:
+    return len(parse_slots(slots_json))
+
+
+def layout_ledger(layout_id, slots_json) -> dict:
+    """单个布局的账实视图。
+
+    - 未绑布局：unbound；
+    - 已绑零槽布局：blank（画布空白，禁止当成可绑齐套）；
+    - 已绑有槽布局：ok。
+    """
+    if not layout_id:
+        return {
+            "layout_id": None,
+            "layout_slot_count": 0,
+            "canvas_state": CANVAS_UNBOUND,
+            "usable": False,
+        }
+    count = slot_count_of(slots_json)
+    usable = count > 0
+    return {
+        "layout_id": layout_id,
+        "layout_slot_count": count,
+        "canvas_state": CANVAS_OK if usable else CANVAS_BLANK,
+        "usable": usable,
+    }
+
+
+def assert_layout_exists(conn, layout_id) -> None:
+    """影子草案阶段只校验布局存在，不要求已齐套。"""
+    if not layout_id:
+        return
+    if not conn.execute("SELECT id FROM layouts WHERE id=?", (layout_id,)).fetchone():
+        raise HTTPException(404, "布局不存在")
+
+
+def assert_layout_bindable(conn, layout_id) -> dict:
+    """发布绑定时跨表联查布局槽位账实。
+
+    - 未指定布局：允许（沿用无布局发布，历史行为）；
+    - 指定布局但不存在：404；
+    - 指定布局但零槽：409，禁止当成可绑齐套。
+    返回布局行（含槽位数），供调用方同事务写账。
+    """
+    if not layout_id:
+        return {"layout_id": None, "layout_slot_count": 0}
+    row = conn.execute("SELECT * FROM layouts WHERE id=?", (layout_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "布局不存在")
+    count = slot_count_of(row["slots_json"])
+    if count < 1:
+        raise HTTPException(409, "布局无槽位，不可绑定发布")
+    return {"layout_id": row["id"], "layout_slot_count": count}
 '''
 
 STUBS = r'''

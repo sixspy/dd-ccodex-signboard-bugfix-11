@@ -154,6 +154,28 @@ def require_weekdays(weekdays: str) -> str:
     return ",".join(sorted(set(parts), key=int))
 
 
+def require_slots(slots) -> list:
+    """布局槽位校验：至少一槽，且每槽须为非空对象。
+
+    BUGFIX-11：空槽位布局会让室外绑定后画布空白，正式布局册不得落零槽行。
+    """
+    if not isinstance(slots, list):
+        raise HTTPException(400, "布局槽位须为列表")
+    if not slots:
+        raise HTTPException(400, "布局至少包含一个槽位")
+    for idx, slot in enumerate(slots):
+        if not isinstance(slot, dict) or not slot:
+            raise HTTPException(400, f"第 {idx + 1} 个槽位为空或格式非法")
+        for axis in ("w", "h"):
+            if axis in slot:
+                try:
+                    if float(slot[axis]) <= 0:
+                        raise HTTPException(400, f"第 {idx + 1} 个槽位尺寸非法")
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"第 {idx + 1} 个槽位尺寸非法")
+    return slots
+
+
 def require_positive_int(value, label: str, lo: int = 1, hi: int = 86400) -> int:
     try:
         n = int(value)
@@ -265,6 +287,33 @@ def acquire(lock_key: str, holder: str, ttl_sec: int = 20) -> None:
             (lock_key, holder, now + ttl_sec),
         )
         conn.commit()
+
+
+def acquire_exclusive(lock_key: str, holder: str, ttl_sec: int = 20) -> None:
+    """严格互斥取锁：无论 holder 是否相同，只要锁未过期即拒绝。
+
+    BUGFIX-11「布局创建槽位互斥」用。用 BEGIN IMMEDIATE 把「读锁行 → 写锁行」
+    放进同一写事务，避免两路并发同时读到"无锁"而双成。
+    """
+    now = time.time()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT holder, expires_at FROM write_locks WHERE lock_key=?",
+                (lock_key,),
+            ).fetchone()
+            if row and row["expires_at"] > now:
+                raise HTTPException(409, f"资源锁定中：{row['holder']}")
+            conn.execute(
+                "INSERT INTO write_locks(lock_key,holder,expires_at) VALUES(?,?,?) "
+                "ON CONFLICT(lock_key) DO UPDATE SET holder=excluded.holder, expires_at=excluded.expires_at",
+                (lock_key, holder, now + ttl_sec),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
 
 def release(lock_key: str, holder: str) -> None:

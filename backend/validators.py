@@ -99,6 +99,28 @@ def require_weekdays(weekdays: str) -> str:
     return ",".join(sorted(set(parts), key=int))
 
 
+def require_slots(slots) -> list:
+    """布局槽位校验：至少一槽，且每槽须为非空对象。
+
+    BUGFIX-11：空槽位布局会让室外绑定后画布空白，正式布局册不得落零槽行。
+    """
+    if not isinstance(slots, list):
+        raise HTTPException(400, "布局槽位须为列表")
+    if not slots:
+        raise HTTPException(400, "布局至少包含一个槽位")
+    for idx, slot in enumerate(slots):
+        if not isinstance(slot, dict) or not slot:
+            raise HTTPException(400, f"第 {idx + 1} 个槽位为空或格式非法")
+        for axis in ("w", "h"):
+            if axis in slot:
+                try:
+                    if float(slot[axis]) <= 0:
+                        raise HTTPException(400, f"第 {idx + 1} 个槽位尺寸非法")
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"第 {idx + 1} 个槽位尺寸非法")
+    return slots
+
+
 def require_positive_int(value, label: str, lo: int = 1, hi: int = 86400) -> int:
     try:
         n = int(value)

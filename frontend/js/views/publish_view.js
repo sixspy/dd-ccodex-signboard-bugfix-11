@@ -10,8 +10,10 @@ window.SB_VIEWS["publish-view"] = {
           <input v-model.number="form.screen_id" type="number" placeholder="屏幕ID" />
           <input v-model.number="form.playlist_id" type="number" placeholder="清单ID" />
           <input v-model.number="form.window_id" type="number" placeholder="时段ID" />
+          <input v-model.number="form.layout_id" type="number" placeholder="布局ID(可选)" />
           <input v-model="form.summary" placeholder="摘要" />
         </div>
+        <p class="hint">零槽布局不可绑定；正式发布将整笔拒写，影子草案可写但升正必被拦。</p>
         <div class="row-form">
           <button class="primary" @click="official">正式发布（甲）</button>
           <button class="ghost" @click="shadow">写影子草案（乙）</button>
@@ -24,11 +26,13 @@ window.SB_VIEWS["publish-view"] = {
       <div class="panel">
         <h3>正式发布</h3>
         <table>
-          <thead><tr><th>ID</th><th>屏幕</th><th>清单</th><th>时段</th><th>版本</th><th>摘要</th></tr></thead>
+          <thead><tr><th>ID</th><th>屏幕</th><th>清单</th><th>时段</th><th>版本</th><th>画布</th><th>摘要</th></tr></thead>
           <tbody>
             <tr v-for="p in official" :key="p.id">
               <td>{{ p.id }}</td><td>{{ p.screen_code }}</td><td>{{ p.playlist_code }}</td>
-              <td>{{ p.window_code }}</td><td>v{{ p.version }}</td><td>{{ p.summary }}</td>
+              <td>{{ p.window_code }}</td><td>v{{ p.version }}</td>
+              <td><span class="badge" :class="p.canvas_state === 'ok' ? '' : 'bad'">{{ canvasLabel(p) }}</span></td>
+              <td>{{ p.summary }}</td>
             </tr>
           </tbody>
         </table>
@@ -48,7 +52,7 @@ window.SB_VIEWS["publish-view"] = {
   </div>`,
   data() {
     return {
-      form: { screen_id: 1, playlist_id: 1, window_id: 1, summary: "编排发布" },
+      form: { screen_id: 1, playlist_id: 1, window_id: 1, layout_id: null, summary: "编排发布" },
       shadowId: null, official: [], shadows: [], error: "", msg: ""
     };
   },
@@ -78,6 +82,12 @@ window.SB_VIEWS["publish-view"] = {
         const r = await SB.api("/api/publish/shadow/" + this.shadowId + "/promote", { method: "POST", body: "{}" });
         this.msg = "升正完成 version=" + r.version; await this.reload();
       } catch (e) { this.error = e.message; }
+    },
+    canvasLabel(p) {
+      if (p.canvas_state === "blank") return "空白画布";
+      if (p.canvas_state === "unbound") return "未绑布局";
+      if (p.canvas_state === "missing") return "布局缺失";
+      return "正常";
     }
   }
 };
